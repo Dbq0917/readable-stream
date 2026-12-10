@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>流水预览 · Stream Preview</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0d1117;
+        --panel: #161b22;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --ok: #3fb950;
+        --warn: #d29922;
+        --bad: #f85149;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.5 -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0 0 4px;
+      }
+      .sub {
+        color: var(--muted);
+        margin-bottom: 16px;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 16px;
+      }
+      button {
+        background: var(--panel);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 14px;
+        cursor: pointer;
+        font-size: 13px;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--accent);
+      }
+      button:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #0d1117;
+        font-weight: 600;
+      }
+      label.check {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--muted);
+        font-size: 13px;
+        padding: 6px 4px;
+      }
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+        gap: 8px;
+        margin-bottom: 16px;
+      }
+      .stat {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px 12px;
+      }
+      .stat .k {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .stat .v {
+        font-size: 18px;
+        font-variant-numeric: tabular-nums;
+        margin-top: 2px;
+      }
+      .stat .v.ok {
+        color: var(--ok);
+      }
+      .stat .v.warn {
+        color: var(--warn);
+      }
+      .stat .v.bad {
+        color: var(--bad);
+      }
+      #out {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 12px;
+        height: 46vh;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-all;
+        font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        margin: 0;
+      }
+      #notice {
+        color: var(--muted);
+        font-size: 13px;
+        margin: 0 0 12px;
+        min-height: 1.5em;
+      }
+      #notice.ok {
+        color: var(--ok);
+      }
+      #notice.bad {
+        color: var(--bad);
+      }
+    </style>
+  </head>
+  <body>
+    <h1>流水预览</h1>
+    <div class="sub">合批上限 2 MB · 慢速流每 100 ms 合一次 · 末尾半行照算 · 中断报未落地字节 · 断点续传不重复</div>
+
+    <div class="controls">
+      <button class="primary" id="run160">本地 160 MB 流</button>
+      <button id="run1000">1000 行（末尾无换行）</button>
+      <button id="runAbort">模拟上传（45% 处中断）</button>
+      <button id="resume" disabled>断点续传</button>
+      <button id="pick">选择本地文件…</button>
+      <input type="file" id="file" hidden />
+      <button id="abort" disabled>立即中断</button>
+      <button id="clear">清空</button>
+      <label class="check"><input type="checkbox" id="renderDom" checked /> 渲染到页面</label>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><div class="k">状态</div><div class="v" id="sStatus">空闲</div></div>
+      <div class="stat"><div class="k">耗时</div><div class="v" id="sElapsed">—</div></div>
+      <div class="stat"><div class="k">已提交</div><div class="v" id="sCommitted">—</div></div>
+      <div class="stat"><div class="k">待落地</div><div class="v" id="sPending">—</div></div>
+      <div class="stat"><div class="k">行数</div><div class="v" id="sLines">—</div></div>
+      <div class="stat"><div class="k">刷新次数</div><div class="v" id="sFlushes">—</div></div>
+      <div class="stat"><div class="k">峰值缓冲</div><div class="v" id="sPeak">—</div></div>
+    </div>
+
+    <p id="notice"></p>
+    <pre id="out"></pre>
+
+    <script src="preview.js"></script>
+    <script>
+      const $ = (id) => document.getElementById(id)
+      const out = $('out')
+      const notice = $('notice')
+      const MIB = 1024 * 1024
+      const fmtBytes = (n) => (n >= MIB ? (n / MIB).toFixed(2) + ' MB' : (n / 1024).toFixed(1) + ' KB')
+      const fmtInt = (n) => n.toLocaleString('en-US')
+
+      let active = null
+      let lastPaint = 0
+
+      function setStatus(text, cls) {
+        const el = $('sStatus')
+        el.textContent = text
+        el.className = 'v' + (cls ? ' ' + cls : '')
+      }
+
+      function paint(stats, force) {
+        const now = performance.now()
+        if (!force && now - lastPaint < 100) return
+        lastPaint = now
+        $('sElapsed').textContent = stats.elapsedMs.toFixed(0) + ' ms'
+        $('sCommitted').textContent = fmtBytes(stats.bytesCommitted)
+        const pendingEl = $('sPending')
+        pendingEl.textContent = fmtBytes(stats.pendingBytes)
+        pendingEl.className = 'v' + (stats.pendingBytes > 0 ? ' warn' : '')
+        $('sLines').textContent = fmtInt(stats.lines)
+        $('sFlushes').textContent = fmtInt(stats.flushes)
+        const peakEl = $('sPeak')
+        peakEl.textContent = fmtBytes(stats.peakBufferBytes)
+        peakEl.className = 'v' + (stats.peakBufferBytes <= 2 * MIB ? ' ok' : ' bad')
+      }
+
+      function makePreview(extra) {
+        const render = $('renderDom').checked
+        return new StreamPreview(
+          Object.assign(
+            {
+              commit(text) {
+                if (render) out.append(text)
+              },
+              onProgress: (stats) => paint(stats, false),
+              onInterrupted(stats) {
+                paint(stats, true)
+                setStatus('已中断', 'bad')
+                notice.className = 'bad'
+                notice.textContent =
+                  '上传中断：' + fmtBytes(stats.pendingBytes) + ' 未落地，已渲染 ' + fmtInt(stats.lines) + ' 行。'
+              }
+            },
+            extra
+          )
+        )
+      }
+
+      function setRunning(running) {
+        active = running ? active : null
+        $('abort').disabled = !running
+        for (const id of ['run160', 'run1000', 'runAbort', 'pick']) $(id).disabled = running
+      }
+
+      const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+      async function feed(preview, nextChunk, { yieldEvery = 128, abortAt = Infinity } = {}) {
+        setRunning(true)
+        setStatus('渲染中')
+        let fed = 0
+        let n = 0
+        for (let chunk of nextChunk()) {
+          if (!preview || preview.closed) break
+          preview.write(chunk)
+          fed += typeof chunk === 'string' ? chunk.length : chunk.byteLength
+          if (fed >= abortAt) {
+            preview.interrupt(new Error('upload aborted'))
+            break
+          }
+          if (++n % yieldEvery === 0) await tick()
+        }
+        return preview
+      }
+
+      function* local160() {
+        const line = 'x'.repeat(127) + '\n'
+        const block = line.repeat(8192) // 1 MB
+        for (let b = 0; b < 160; b++) {
+          for (let off = 0; off < block.length; off += 65536) {
+            yield block.slice(off, off + 65536)
+          }
+        }
+      }
+
+      $('run160').onclick = async () => {
+        $('clear').onclick()
+        const preview = makePreview()
+        active = preview
+        await feed(preview, local160)
+        const stats = preview.end()
+        paint(stats, true)
+        setRunning(false)
+        const ok = stats.elapsedMs <= 1400 && stats.peakBufferBytes <= 2 * MIB
+        setStatus('完成', ok ? 'ok' : 'warn')
+        notice.className = ok ? 'ok' : 'bad'
+        notice.textContent =
+          '160 MB 渲染完成：' + stats.elapsedMs.toFixed(0) + ' ms，峰值缓冲 ' + fmtBytes(stats.peakBufferBytes) +
+          '，刷新 ' + fmtInt(stats.flushes) + ' 次，' + fmtInt(stats.lines) + ' 行。'
+      }
+
+      $('run1000').onclick = () => {
+        $('clear').onclick()
+        const text = Array.from({ length: 1000 }, (_, i) => 'line-' + i).join('\n')
+        const preview = makePreview()
+        for (let off = 0; off < text.length; off += 777) preview.write(text.slice(off, off + 777))
+        const stats = preview.end()
+        paint(stats, true)
+        const ok = stats.lines === 1000
+        setStatus('完成', ok ? 'ok' : 'bad')
+        notice.className = ok ? 'ok' : 'bad'
+        notice.textContent = ok ? '末尾无换行符：1000 行一条不少。' : '行数错误：' + stats.lines + '/1000'
+      }
+
+      let abortContent = null
+      let abortSnapshot = null
+      const ABORT_LINES = 192 * 1024 // 24 MB
+
+      $('runAbort').onclick = async () => {
+        $('clear').onclick()
+        if (!abortContent) {
+          const rows = new Array(ABORT_LINES)
+          for (let i = 0; i < ABORT_LINES; i++) rows[i] = ('row-' + i).padEnd(127, 'x') + '\n'
+          abortContent = rows.join('')
+        }
+        const preview = makePreview()
+        active = preview
+        let off = 0
+        const gen = function* () {
+          while (off < abortContent.length) {
+            yield abortContent.slice(off, off + 65536)
+            off += 65536
+          }
+        }
+        await feed(preview, gen, { yieldEvery: 8, abortAt: Math.floor(abortContent.length * 0.45) })
+        abortSnapshot = preview.closed ? preview.stats() : preview.end()
+        setRunning(false)
+        $('resume').disabled = !preview.closed
+      }
+
+      $('resume').onclick = async () => {
+        if (!abortSnapshot) return
+        $('resume').disabled = true
+        setStatus('续传中')
+        notice.className = ''
+        notice.textContent = '从字节偏移 ' + fmtInt(abortSnapshot.bytesCommitted) + ' 续传…'
+        const preview = makePreview({
+          initialBytes: abortSnapshot.bytesCommitted,
+          initialLines: abortSnapshot.lines
+        })
+        active = preview
+        let off = abortSnapshot.bytesCommitted
+        const gen = function* () {
+          while (off < abortContent.length) {
+            yield abortContent.slice(off, off + 65536)
+            off += 65536
+          }
+        }
+        await feed(preview, gen, { yieldEvery: 8 })
+        const stats = preview.end()
+        paint(stats, true)
+        setRunning(false)
+        const ok = stats.lines === ABORT_LINES && stats.bytesCommitted === abortContent.length
+        setStatus('完成', ok ? 'ok' : 'bad')
+        notice.className = ok ? 'ok' : 'bad'
+        notice.textContent = ok
+          ? '续传完成：共 ' + fmtInt(stats.lines) + ' 行，已渲染的行一条没重复、一条没丢。'
+          : '续传校验失败：' + fmtInt(stats.lines) + '/' + fmtInt(ABORT_LINES) + ' 行'
+      }
+
+      $('pick').onclick = () => $('file').click()
+      $('file').onchange = async (e) => {
+        const file = e.target.files[0]
+        if (!file) return
+        $('clear').onclick()
+        const preview = makePreview()
+        active = preview
+        setRunning(true)
+        setStatus('读取中')
+        const reader = file.stream().getReader()
+        try {
+          for (;;) {
+            if (preview.closed) break
+            const { done, value } = await reader.read()
+            if (done) break
+            preview.write(value)
+          }
+        } catch (err) {
+          preview.interrupt(err)
+        }
+        const stats = preview.closed ? preview.stats() : preview.end()
+        paint(stats, true)
+        setRunning(false)
+        if (!preview.closed || stats.pendingBytes === 0) setStatus('完成', 'ok')
+      }
+
+      $('abort').onclick = () => {
+        if (active && !active.closed) active.interrupt(new Error('manual abort'))
+        setRunning(false)
+      }
+
+      $('clear').onclick = () => {
+        out.textContent = ''
+        notice.textContent = ''
+        notice.className = ''
+        abortSnapshot = null
+        $('resume').disabled = true
+        for (const id of ['sElapsed', 'sCommitted', 'sPending', 'sLines', 'sFlushes', 'sPeak']) {
+          $(id).textContent = '—'
+          $(id).className = 'v'
+        }
+        setStatus('空闲')
+      }
+    </script>
+  </body>
+</html>
